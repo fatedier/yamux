@@ -209,6 +209,9 @@ larger window.
 Both sides should track the number of bytes sent in Data frames
 only, as only they are tracked as part of the window size.
 
+A window update must not cause the recipient's send window to overflow
+32 bits; an update that would do so is a protocol error.
+
 ## Session termination
 
 When a session is being terminated, the Go Away message should
