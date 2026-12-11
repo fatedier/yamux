@@ -6,6 +6,7 @@ package yamux
 import (
 	"bytes"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -79,6 +80,13 @@ type Stream struct {
 	sendHdr  header
 	sendLock sync.Mutex
 
+	// pendingSendMax and sendCommitted are written by write and read by
+	// commitDataSend on the send goroutine. Writes are serialized by sendLock;
+	// the atomics provide the cross-goroutine ordering for the callback.
+	pendingSendMax atomic.Uint32
+	sendCommitted  atomic.Bool
+	onDataCommit   func()
+
 	recvNotifyCh chan struct{}
 	sendNotifyCh chan struct{}
 
@@ -112,6 +120,7 @@ func newStream(session *Session, id uint32, state streamState) *Stream {
 	if state == streamInit || state == streamSYNReceived {
 		s.openInFlight = true
 	}
+	s.onDataCommit = s.commitDataSend
 	s.readDeadline.Store(time.Time{})
 	s.writeDeadline.Store(time.Time{})
 	return s
@@ -240,9 +249,10 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 	return total, nil
 }
 
-// write is used to write to the stream, may return on a short write. The
-// stream send window is decremented only after the complete request succeeds.
-// A queued timeout/shutdown therefore returns n=0, while a committed
+// write is used to write to the stream, may return on a short write. The send
+// window is pre-deducted when the request commits and refunded if the committed
+// transport write fails, so failed data does not consume credit. A queued
+// timeout/shutdown therefore returns n=0 without deduction, while a committed
 // transport error also returns n=0 with the actual transport error.
 func (s *Stream) write(b []byte) (n int, err error) {
 	var flags uint16
@@ -267,7 +277,9 @@ START:
 		return 0, ErrSessionShutdown
 	}
 
-	// If there is no data available, block
+	// Write is serialized by sendLock; only incrSendWindow can change the
+	// window between this read and the pre-deduction, and it only increases
+	// it. The subtraction therefore cannot underflow.
 	window := atomic.LoadUint32(&s.sendWindow)
 	if window == 0 {
 		goto WAIT
@@ -281,17 +293,23 @@ START:
 	max = min(window, uint32(len(b)))
 	body = b[:max]
 
-	// Send the header
+	// Send the header. Pre-deduct at commit so the peer can use the credited
+	// window immediately; a queued cancellation never reaches this hook. The
+	// callback is bound once per stream to keep DATA frames allocation-free.
+	// A claimed request completes before waitForSendErrWithAbort returns, so
+	// the callback cannot outlive this frame's fields.
 	s.sendHdr.encode(typeData, flags, s.id, max)
-	if err = s.session.waitForSendErrWithAbort(s.sendHdr, body, flagsRollback, nil, s.resetCh); err != nil {
+	s.pendingSendMax.Store(max)
+	s.sendCommitted.Store(false)
+	if err = s.session.waitForSendErrWithAbort(s.sendHdr, body, flagsRollback, s.onDataCommit, s.resetCh); err != nil {
+		if s.sendCommitted.Load() {
+			s.refundSendWindow(max)
+		}
 		return 0, err
 	}
 
-	// Reduce our send window
-	atomic.AddUint32(&s.sendWindow, ^uint32(max-1))
-
 	// Unlock
-	return int(max), err
+	return int(max), nil
 
 WAIT:
 	var timeout <-chan time.Time
@@ -798,14 +816,45 @@ func (s *Stream) notifyWaiting() {
 	asyncNotify(s.establishCh)
 }
 
+// commitDataSend pre-deducts the current DATA frame when sendLoop commits it.
+func (s *Stream) commitDataSend() {
+	max := s.pendingSendMax.Load()
+	atomic.AddUint32(&s.sendWindow, ^uint32(max-1))
+	s.sendCommitted.Store(true)
+}
+
+// refundSendWindow returns credit for a committed DATA frame whose transport
+// write failed. A concurrent window update may have raised sendWindow since
+// the pre-deduction; cap at MaxUint32 rather than wrapping or adding state.
+func (s *Stream) refundSendWindow(max uint32) {
+	for {
+		window := atomic.LoadUint32(&s.sendWindow)
+		if max > math.MaxUint32-window {
+			atomic.StoreUint32(&s.sendWindow, math.MaxUint32)
+			return
+		}
+		if atomic.CompareAndSwapUint32(&s.sendWindow, window, window+max) {
+			return
+		}
+	}
+}
+
 // incrSendWindow updates the size of our send window
 func (s *Stream) incrSendWindow(hdr header, flags uint16) error {
+	delta := hdr.Length()
+	for {
+		window := atomic.LoadUint32(&s.sendWindow)
+		if delta > math.MaxUint32-window {
+			return ErrSendWindowExceeded
+		}
+		if atomic.CompareAndSwapUint32(&s.sendWindow, window, window+delta) {
+			break
+		}
+	}
+
 	if err := s.processFlags(flags); err != nil {
 		return err
 	}
-
-	// Increase window, unblock a sender
-	atomic.AddUint32(&s.sendWindow, hdr.Length())
 	asyncNotify(s.sendNotifyCh)
 	return nil
 }

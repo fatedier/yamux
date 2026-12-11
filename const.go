@@ -51,6 +51,10 @@ var (
 	// ErrReceiveWindowExceeded indicates the window was exceeded
 	ErrRecvWindowExceeded = fmt.Errorf("recv window exceeded")
 
+	// ErrSendWindowExceeded indicates a peer's window update would overflow
+	// the uint32 send window.
+	ErrSendWindowExceeded = fmt.Errorf("send window exceeded")
+
 	// ErrTimeout is used when we reach an IO deadline
 	ErrTimeout = &NetError{
 		err: fmt.Errorf("i/o deadline reached"),
