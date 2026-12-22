@@ -40,7 +40,7 @@ func TestStreamResetBufferedBeforeAccept(t *testing.T) {
 				pending := s.streams[2]
 				s.streamLock.Unlock()
 				pending.recvLock.Lock()
-				buffered, window := pending.recvBuf.Len(), pending.recvWindow
+				buffered, window := pending.recvBuf.len(), pending.recvWindow
 				pending.recvLock.Unlock()
 				if len(s.acceptCh) != 1 || buffered != len(payload) || window != initialStreamWindow-uint32(len(payload)) {
 					t.Fatalf("before RST: queued=%d buffered=%d window=%d", len(s.acceptCh), buffered, window)
@@ -162,7 +162,7 @@ func TestStreamReadBufferedDataAfterNestedTransportReset(t *testing.T) {
 		}
 		synctest.Wait()
 		reader.recvLock.Lock()
-		buffered, window := reader.recvBuf.Len(), reader.recvWindow
+		buffered, window := reader.recvBuf.len(), reader.recvWindow
 		reader.recvLock.Unlock()
 		if buffered != len(payload) || window != 0 {
 			t.Fatalf("before outer reset: buffered=%d window=%d", buffered, window)
@@ -201,7 +201,7 @@ func TestStreamResetCommittedReadTransportError(t *testing.T) {
 	resetSynctest(t, func(t *testing.T) {
 		stream, conn := newResetTestStream(t)
 		payload := bytes.Repeat([]byte("x"), int(initialStreamWindow/2))
-		stream.recvBuf = bytes.NewBuffer(payload)
+		stream.recvBuf.seed(payload)
 		stream.recvWindow -= uint32(len(payload))
 		buf := make([]byte, len(payload))
 		var n int

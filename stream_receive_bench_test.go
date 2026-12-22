@@ -16,7 +16,7 @@ func BenchmarkStreamReceiveBuffered(b *testing.B) {
 	for _, size := range []int{32 * 1024, 128 * 1024} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			s := newStream(newSendTestSession(nil, time.Second), 1, streamEstablished)
-			s.recvBuf = bytes.NewBuffer(make([]byte, 1, 4*size))
+			s.recvBuf.seed([]byte{0})
 			h := header(make([]byte, headerSize))
 			h.encode(typeData, 0, s.id, uint32(size))
 			payload := make([]byte, size)
@@ -29,7 +29,7 @@ func BenchmarkStreamReceiveBuffered(b *testing.B) {
 				if err := s.readData(h, 0, reader); err != nil {
 					b.Fatal(err)
 				}
-				s.recvBuf.Next(size)
+				s.recvBuf.consume(size)
 				s.recvWindow += uint32(size)
 			}
 		})

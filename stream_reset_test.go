@@ -56,9 +56,7 @@ func assertResetIO(t *testing.T, stream *Stream) {
 	}
 	stream.recvLock.Lock()
 	defer stream.recvLock.Unlock()
-	if stream.recvBuf != nil {
-		t.Fatal("reset retained the receive buffer")
-	}
+	stream.recvBuf.assertReleased(t)
 }
 
 func assertRST(t *testing.T, frame []byte, id uint32) {
@@ -112,7 +110,7 @@ func TestStreamResetConcurrentResult(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			resetSynctest(t, func(t *testing.T) {
 				stream, conn := newResetTestStream(t)
-				stream.recvBuf = bytes.NewBufferString("unread")
+				stream.recvBuf.seed([]byte("unread"))
 				first := resetAsync(stream.Reset)
 				assertRST(t, awaitControlledWrite(t, conn), stream.id)
 				const callers = 16
@@ -470,7 +468,7 @@ func TestStreamResetReadWindowUpdate(t *testing.T) {
 		stream, conn := newResetTestStream(t)
 		blockResetTransport(t, stream.session, conn)
 		payload := bytes.Repeat([]byte("x"), int(initialStreamWindow/2))
-		stream.recvBuf = bytes.NewBuffer(payload)
+		stream.recvBuf.seed(payload)
 		stream.recvWindow -= uint32(len(payload))
 		var n int
 		read := resetAsync(func() error {
@@ -588,7 +586,7 @@ func TestStreamResetVersionZeroWire(t *testing.T) {
 				stream := openResetWireStream(t, s, peer, ack)
 				writeResetWireFrame(t, peer, typeData, 0, stream.id, []byte("unread"))
 				synctest.Wait()
-				if stream.recvBuf == nil || stream.recvBuf.String() != "unread" {
+				if string(stream.recvBuf.bytes()) != "unread" {
 					t.Fatal("payload not buffered before Reset")
 				}
 				reset := resetAsync(stream.Reset)
@@ -833,7 +831,7 @@ func TestStreamResetBufferedReadShutdown(t *testing.T) {
 			resetSynctest(t, func(t *testing.T) {
 				stream, conn := newResetTestStream(t)
 				payload := bytes.Repeat([]byte("x"), int(initialStreamWindow/2))
-				stream.recvBuf = bytes.NewBuffer(payload)
+				stream.recvBuf.seed(payload)
 				stream.recvWindow -= uint32(len(payload))
 				if reset {
 					blockResetTransport(t, stream.session, conn)

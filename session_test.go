@@ -664,7 +664,10 @@ func TestSendData_Large(t *testing.T) {
 			return
 		}
 
-		t.Logf("cap=%d, n=%d\n", stream.recvBuf.Cap(), sz)
+		stream.recvLock.Lock()
+		capacity := stream.recvBuf.chunkCapacity()
+		stream.recvLock.Unlock()
+		t.Logf("cap=%d, n=%d\n", capacity, sz)
 		errCh <- nil
 	}()
 
@@ -1815,13 +1818,6 @@ func (r *fragmentedReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 type terminalErrorReader struct {
 	data []byte
 	err  error
@@ -2382,7 +2378,7 @@ func TestStreamReadData_FragmentedBody(t *testing.T) {
 		t.Fatalf("read fragmented DATA: %v", err)
 	}
 	stream.recvLock.Lock()
-	got := append([]byte(nil), stream.recvBuf.Bytes()...)
+	got := stream.recvBuf.bytes()
 	remaining := stream.recvWindow
 	stream.recvLock.Unlock()
 	if !bytes.Equal(got, payload) {
@@ -2406,7 +2402,7 @@ func TestStreamReadData_ExactLengthPreservesReaderError(t *testing.T) {
 		t.Fatalf("exact DATA error: got %v, want %v", err, transportErr)
 	}
 	stream.recvLock.Lock()
-	got := append([]byte(nil), stream.recvBuf.Bytes()...)
+	got := stream.recvBuf.bytes()
 	remaining := stream.recvWindow
 	stream.recvLock.Unlock()
 	if !bytes.Equal(got, payload) {
@@ -2451,7 +2447,7 @@ func TestStreamReadData_TruncatedBodyRetainsPartialBytes(t *testing.T) {
 	if !stream.recvLock.TryLock() {
 		t.Fatal("receive lock remained held after truncated DATA")
 	}
-	gotBytes := append([]byte(nil), stream.recvBuf.Bytes()...)
+	gotBytes := stream.recvBuf.bytes()
 	gotWindow := stream.recvWindow
 	stream.recvLock.Unlock()
 	if !bytes.Equal(gotBytes, []byte("cut")) {
@@ -2667,7 +2663,7 @@ func TestStreamReadBufferedDataIgnoresShutdownWriteError(t *testing.T) {
 	stream := newStream(session, 1, streamEstablished)
 	payload := bytes.Repeat([]byte{'x'}, int(session.config.MaxStreamWindowSize))
 	stream.recvLock.Lock()
-	stream.recvBuf = bytes.NewBuffer(payload)
+	stream.recvBuf.seed(payload)
 	stream.recvWindow = 0
 	stream.recvLock.Unlock()
 	sendLoopErrCh := startSendLoop(session)
@@ -2705,7 +2701,7 @@ func TestStreamReadBufferedDataPropagatesRequestTimeout(t *testing.T) {
 	stream := newStream(session, 1, streamEstablished)
 	payload := []byte("buffered request error")
 	stream.recvLock.Lock()
-	stream.recvBuf = bytes.NewBuffer(append([]byte(nil), payload...))
+	stream.recvBuf.seed(payload)
 	stream.recvWindow = 0
 	stream.recvLock.Unlock()
 	if session.shutdownError() != nil {
