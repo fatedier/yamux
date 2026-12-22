@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const maxAutoTuneRTT = 2 * time.Second
+
 type streamState int
 
 const (
@@ -65,6 +67,8 @@ type Stream struct {
 
 	recvBuf          recvBuffer
 	recvWindowTarget uint32
+	epochStart       time.Time
+	epochBytes       uint64
 	recvLock         sync.Mutex
 	// recvReset is protected by recvLock so an in-flight frame cannot refill
 	// the receive buffer after either a local or remote reset.
@@ -104,6 +108,10 @@ type Stream struct {
 // newStream is used to construct a new stream within
 // a given session for an ID
 func newStream(session *Session, id uint32, state streamState) *Stream {
+	target := session.config.InitialStreamWindowSize
+	if target == 0 {
+		target = session.config.MaxStreamWindowSize
+	}
 	s := &Stream{
 		id:               id,
 		session:          session,
@@ -111,7 +119,7 @@ func newStream(session *Session, id uint32, state streamState) *Stream {
 		controlHdr:       header(make([]byte, headerSize)),
 		sendHdr:          header(make([]byte, headerSize)),
 		recvWindow:       initialStreamWindow,
-		recvWindowTarget: session.config.MaxStreamWindowSize,
+		recvWindowTarget: target,
 		sendWindow:       initialStreamWindow,
 		recvNotifyCh:     make(chan struct{}, 1),
 		sendNotifyCh:     make(chan struct{}, 1),
@@ -186,6 +194,9 @@ START:
 
 	// Read any bytes
 	n = s.recvBuf.Read(b)
+	if s.session.dynamicWindowEnabled() {
+		s.addEpochBytes(uint64(n))
+	}
 	s.recvLock.Unlock()
 	s.stateLock.Unlock()
 
@@ -372,6 +383,41 @@ func (s *Stream) sendFlags() (uint16, func()) {
 	return flags, rollback
 }
 
+// addEpochBytes counts bytes consumed since the last window update.
+// The caller holds recvLock.
+func (s *Stream) addEpochBytes(n uint64) {
+	if n > math.MaxUint64-s.epochBytes {
+		s.epochBytes = math.MaxUint64
+		return
+	}
+	s.epochBytes += n
+}
+
+// nextRecvWindowTarget doubles the window when the read rate would drain a
+// full window in less than four round trips. The caller holds recvLock.
+func (s *Stream) nextRecvWindowTarget(now time.Time) uint32 {
+	target := s.recvWindowTarget
+	maxWindow := s.session.config.MaxStreamWindowSize
+	if !s.session.dynamicWindowEnabled() || target >= maxWindow || s.epochStart.IsZero() || s.epochBytes == 0 {
+		return target
+	}
+	rtt := s.session.smoothedRTT()
+	if rtt <= 0 {
+		return target
+	}
+	if rtt > maxAutoTuneRTT {
+		rtt = maxAutoTuneRTT
+	}
+	fraction := math.Min(float64(s.epochBytes)/float64(target), 1)
+	if now.Sub(s.epochStart) >= time.Duration(4*fraction*float64(rtt)) {
+		return target
+	}
+	if target <= math.MaxUint32/2 {
+		return min(target*2, maxWindow)
+	}
+	return maxWindow
+}
+
 // sendWindowUpdate potentially sends a window update enabling
 // further writes to take place. Must be invoked with the lock.
 func (s *Stream) sendWindowUpdate() error {
@@ -399,15 +445,30 @@ func (s *Stream) sendWindowUpdateWithHooks(onCancel func()) (bool, error) {
 		s.recvLock.Unlock()
 		return false, nil
 	}
-	max := s.recvWindowTarget
+	prevTarget := s.recvWindowTarget
 	bufLen := uint32(s.recvBuf.len())
-	delta := (max - bufLen) - s.recvWindow
+	// A partial frame on transport failure can leave buffered bytes that
+	// were never charged to recvWindow. Never advertise a wrapped delta.
+	var delta uint32
+	if bufLen <= prevTarget && s.recvWindow <= prevTarget-bufLen {
+		delta = (prevTarget - bufLen) - s.recvWindow
+	}
 
 	// Check if we can omit the update
-	if delta < (max/2) && flags == 0 {
+	if delta < prevTarget/2 && flags == 0 {
 		s.recvLock.Unlock()
 		return false, nil
 	}
+
+	prevEpochStart, prevEpochBytes := s.epochStart, s.epochBytes
+	now := time.Now()
+	if flags == 0 {
+		if nextTarget := s.nextRecvWindowTarget(now); nextTarget > prevTarget {
+			s.recvWindowTarget = nextTarget
+			delta = (nextTarget - bufLen) - s.recvWindow
+		}
+	}
+	s.epochStart, s.epochBytes = now, 0
 
 	// Reserve the advertised credit before enqueueing so a committed header
 	// cannot race a peer that starts using the update immediately. A queued
@@ -428,6 +489,10 @@ func (s *Stream) sendWindowUpdateWithHooks(onCancel func()) (bool, error) {
 			// clamp defensively instead of allowing uint32 underflow.
 			s.recvWindow = 0
 		}
+		s.recvWindowTarget = prevTarget
+		s.epochStart = prevEpochStart
+		// Preserve reads that took place while the update was queued.
+		s.addEpochBytes(prevEpochBytes)
 		s.recvLock.Unlock()
 		if flagsRollback != nil {
 			flagsRollback()

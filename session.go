@@ -18,6 +18,8 @@ import (
 	"time"
 )
 
+const maxConsecutivePingSends = 8
+
 // Session is used to wrap a reliable ordered connection and to
 // multiplex it into multiple streams.
 type Session struct {
@@ -48,10 +50,12 @@ type Session struct {
 	// bufRead is a buffered reader
 	bufRead *bufio.Reader
 
-	// pings is used to track inflight pings
-	pings    map[uint32]chan struct{}
-	pingID   uint32
-	pingLock sync.Mutex
+	// pingLock protects pending pings, their reply times, and pingID.
+	pings        map[uint32]chan struct{}
+	pingAckTimes map[uint32]time.Time
+	pingID       uint32
+	pingLock     sync.Mutex
+	rtt          atomic.Int64 // Smoothed round-trip time in nanoseconds, zero until sampled.
 
 	// streams maps a stream id to a stream, and inflight has an entry
 	// for any outgoing stream that has not yet been established. Both are
@@ -72,6 +76,8 @@ type Session struct {
 	// sendCh is used to mark a stream as ready to send,
 	// or to send a header out directly.
 	sendCh chan *sendReady
+	// pingCh gives Ping requests and replies priority between complete frames.
+	pingCh chan *sendReady
 
 	// recvDoneCh is closed when recv() exits to avoid a race
 	// between stream registration and stream shutdown
@@ -217,6 +223,7 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 		synCh:        make(chan struct{}, config.AcceptBacklog),
 		acceptCh:     make(chan *Stream, config.AcceptBacklog),
 		sendCh:       make(chan *sendReady, 64),
+		pingCh:       make(chan *sendReady, 32),
 		recvDoneCh:   make(chan struct{}),
 		sendDoneCh:   make(chan struct{}),
 		shutdownCh:   make(chan struct{}),
@@ -230,8 +237,19 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 	go s.send()
 	if config.EnableKeepAlive {
 		go s.keepalive()
+		if s.dynamicWindowEnabled() {
+			// Only periodic keepalive failures terminate the session.
+			go func() { _, _ = s.Ping() }()
+		}
+	} else if s.dynamicWindowEnabled() {
+		go s.measureRTTLoop()
 	}
 	return s
+}
+
+func (s *Session) dynamicWindowEnabled() bool {
+	initial := s.config.InitialStreamWindowSize
+	return initial > 0 && initial < s.config.MaxStreamWindowSize
 }
 
 // IsClosed does a safe check to see if we have shutdown
@@ -516,21 +534,25 @@ func (s *Session) Ping() (time.Duration, error) {
 	defer func() {
 		s.pingLock.Lock()
 		delete(s.pings, id)
+		delete(s.pingAckTimes, id)
 		s.pingLock.Unlock()
 	}()
 
 	// Send the ping request
 	hdr := header(make([]byte, headerSize))
 	hdr.encode(typePing, flagSYN, 0, id)
+	// Start at commitment to exclude queue time. A successful send wait
+	// receives ready.done after this callback, even if the pong arrived first.
+	var sentAt time.Time
+	onCommit := func() { sentAt = time.Now() }
 	// Ping owns its copied header and has no caller-owned body. Its caller may
 	// stop waiting after commitment so keepalive can still terminate a session
 	// whose transport cannot enforce write deadlines.
-	if err := s.waitForSendErrWithAbortBounded(hdr, nil, nil, nil, nil, true); err != nil {
+	if err := s.waitForSendErrWithAbortBounded(hdr, nil, nil, onCommit, nil, true); err != nil {
 		return 0, err
 	}
 
 	// Wait for a response
-	start := time.Now()
 	select {
 	case <-ch:
 	case <-time.After(s.config.ConnectionWriteTimeout):
@@ -539,8 +561,54 @@ func (s *Session) Ping() (time.Duration, error) {
 		return 0, ErrSessionShutdown
 	}
 
-	// Compute the RTT
-	return time.Since(start), nil
+	s.pingLock.Lock()
+	recvAt := s.pingAckTimes[id]
+	delete(s.pingAckTimes, id)
+	s.pingLock.Unlock()
+	if sentAt.IsZero() || recvAt.IsZero() {
+		return 0, nil
+	}
+	rtt := recvAt.Sub(sentAt)
+	s.recordRTT(rtt)
+	return rtt, nil
+}
+
+func (s *Session) smoothedRTT() time.Duration {
+	return time.Duration(s.rtt.Load())
+}
+
+func (s *Session) recordRTT(sample time.Duration) {
+	if sample <= 0 {
+		return
+	}
+	for {
+		prev := s.rtt.Load()
+		next := int64(sample)
+		if prev != 0 {
+			next = prev/2 + next/2
+		}
+		if s.rtt.CompareAndSwap(prev, next) {
+			return
+		}
+	}
+}
+
+// measureRTTLoop samples immediately and then waits one interval between
+// probes. With keepalive disabled, a missed reply is non-fatal.
+func (s *Session) measureRTTLoop() {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-s.shutdownCh:
+			return
+		case <-timer.C:
+			if _, err := s.Ping(); err == ErrSessionShutdown {
+				return
+			}
+			timer.Reset(s.config.KeepAliveInterval)
+		}
+	}
 }
 
 // keepalive is a long running goroutine that periodically does
@@ -617,8 +685,12 @@ func (s *Session) waitForSendErrWithAbortBounded(hdr header, body []byte, onCanc
 		ready.cancel()
 		return ErrSessionShutdown
 	}
+	queue := s.sendCh
+	if boundedPing {
+		queue = s.pingCh
+	}
 	select {
-	case s.sendCh <- ready:
+	case queue <- ready:
 	case <-abortCh:
 		if ready.cancel() {
 			return ErrConnectionReset
@@ -674,8 +746,12 @@ func (s *Session) sendNoWait(hdr header) error {
 	}()
 
 	ready := newSendReady(hdr)
+	queue := s.sendCh
+	if hdr.MsgType() == typePing {
+		queue = s.pingCh
+	}
 	select {
-	case s.sendCh <- ready:
+	case queue <- ready:
 		return nil
 	case <-s.shutdownCh:
 		ready.cancel()
@@ -755,28 +831,57 @@ func (s *Session) sendLoop() error {
 		}
 		return nil
 	}
-	for {
-		select {
-		case ready := <-s.sendCh:
-			body, ok := ready.claim()
-			if !ok {
-				continue
-			}
-
-			if err := write(ready.Hdr, body); err != nil {
-				if os.IsTimeout(err) {
-					err = ErrConnectionWriteTimeout
-				}
-				s.recordShutdownErr(err)
-				ready.complete(err)
-				return err
-			}
-
-			ready.complete(nil)
-		case <-s.shutdownCh:
+	sendOne := func(ready *sendReady) error {
+		body, ok := ready.claim()
+		if !ok {
 			return nil
 		}
+		err := write(ready.Hdr, body)
+		if err != nil {
+			if os.IsTimeout(err) {
+				err = ErrConnectionWriteTimeout
+			}
+			s.recordShutdownErr(err)
+		}
+		ready.complete(err)
+		return err
 	}
+	pingStreak := 0
+	for !s.IsClosed() {
+		// Give a waiting stream frame the next slot after a burst of pings.
+		var ready *sendReady
+		fromPing := false
+		if pingStreak < maxConsecutivePingSends {
+			select {
+			case ready = <-s.pingCh:
+				fromPing = true
+			default:
+			}
+		} else {
+			select {
+			case ready = <-s.sendCh:
+			default:
+			}
+		}
+		if ready == nil {
+			select {
+			case ready = <-s.pingCh:
+				fromPing = true
+			case ready = <-s.sendCh:
+			case <-s.shutdownCh:
+				return nil
+			}
+		}
+		if !fromPing {
+			pingStreak = 0
+		} else if pingStreak < maxConsecutivePingSends {
+			pingStreak++
+		}
+		if err := sendOne(ready); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func writeFrame(w io.Writer, p []byte) error {
@@ -915,6 +1020,10 @@ func (s *Session) handlePing(hdr header) error {
 	ch := s.pings[pingID]
 	if ch != nil {
 		delete(s.pings, pingID)
+		if s.pingAckTimes == nil {
+			s.pingAckTimes = make(map[uint32]time.Time)
+		}
+		s.pingAckTimes[pingID] = time.Now()
 		close(ch)
 	}
 	s.pingLock.Unlock()
