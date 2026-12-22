@@ -4,7 +4,6 @@
 package yamux
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -132,7 +131,7 @@ func TestStreamResetStaleOwnership(t *testing.T) {
 func TestStreamResetAfterTimeout(t *testing.T) {
 	resetSynctest(t, func(t *testing.T) {
 		stream, conn := newResetTestStream(t)
-		stream.recvBuf = bytes.NewBufferString("buffered")
+		stream.recvBuf.seed([]byte("buffered"))
 		stream.closeTimeout() // Must return without waiting for the transport.
 		if err := stream.Reset(); err != nil {
 			t.Fatal(err)

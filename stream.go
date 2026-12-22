@@ -4,7 +4,6 @@
 package yamux
 
 import (
-	"bytes"
 	"io"
 	"math"
 	"sync"
@@ -64,14 +63,15 @@ type Stream struct {
 	openInFlight bool
 	openPending  bool
 
-	recvBuf  *bytes.Buffer
-	recvLock sync.Mutex
+	recvBuf          recvBuffer
+	recvWindowTarget uint32
+	recvLock         sync.Mutex
 	// recvReset is protected by recvLock so an in-flight frame cannot refill
 	// the receive buffer after either a local or remote reset.
 	recvReset bool
-	// recvInFlight reserves the unpublished tail of recvBuf for recvLoop.
-	// A normal close must wait for that frame before reporting EOF. Reset
-	// discards it immediately. Protected by recvLock.
+	// recvInFlight marks an admitted frame being read outside the locks.
+	// A normal close waits for publication before reporting EOF. Reset
+	// prevents publication. Protected by recvLock.
 	recvInFlight bool
 
 	controlHdr     header
@@ -105,17 +105,18 @@ type Stream struct {
 // a given session for an ID
 func newStream(session *Session, id uint32, state streamState) *Stream {
 	s := &Stream{
-		id:           id,
-		session:      session,
-		state:        state,
-		controlHdr:   header(make([]byte, headerSize)),
-		sendHdr:      header(make([]byte, headerSize)),
-		recvWindow:   initialStreamWindow,
-		sendWindow:   initialStreamWindow,
-		recvNotifyCh: make(chan struct{}, 1),
-		sendNotifyCh: make(chan struct{}, 1),
-		establishCh:  make(chan struct{}, 1),
-		resetCh:      make(chan struct{}),
+		id:               id,
+		session:          session,
+		state:            state,
+		controlHdr:       header(make([]byte, headerSize)),
+		sendHdr:          header(make([]byte, headerSize)),
+		recvWindow:       initialStreamWindow,
+		recvWindowTarget: session.config.MaxStreamWindowSize,
+		sendWindow:       initialStreamWindow,
+		recvNotifyCh:     make(chan struct{}, 1),
+		sendNotifyCh:     make(chan struct{}, 1),
+		establishCh:      make(chan struct{}, 1),
+		resetCh:          make(chan struct{}),
 	}
 	if state == streamInit || state == streamSYNReceived {
 		s.openInFlight = true
@@ -156,7 +157,7 @@ START:
 		fallthrough
 	case streamClosed:
 		s.recvLock.Lock()
-		if !s.recvInFlight && (s.recvBuf == nil || s.recvBuf.Len() == 0) {
+		if !s.recvInFlight && s.recvBuf.len() == 0 {
 			err = s.readErr
 			if err == nil {
 				err = io.EOF
@@ -172,7 +173,7 @@ START:
 	}
 	// If there is no data available, block
 	s.recvLock.Lock()
-	if s.recvBuf == nil || s.recvBuf.Len() == 0 {
+	if s.recvBuf.len() == 0 {
 		if shutdownCh == nil && !s.recvInFlight {
 			s.recvLock.Unlock()
 			s.stateLock.Unlock()
@@ -184,7 +185,7 @@ START:
 	}
 
 	// Read any bytes
-	n, _ = s.recvBuf.Read(b)
+	n = s.recvBuf.Read(b)
 	s.recvLock.Unlock()
 	s.stateLock.Unlock()
 
@@ -386,13 +387,10 @@ func (s *Stream) sendWindowUpdateWithHooks(onCancel func()) (bool, error) {
 	s.controlHdrLock.Lock()
 	defer s.controlHdrLock.Unlock()
 
-	// Determine the delta update
-	max := s.session.config.MaxStreamWindowSize
 	// Determine the flags before taking recvLock so the lock order remains
 	// stateLock -> recvLock, matching the read-side terminal check.
 	flags, flagsRollback := s.sendFlags()
 
-	var bufLen uint32
 	s.recvLock.Lock()
 	if s.recvReset {
 		// Reset discarded the buffer without returning receive credit. That
@@ -401,9 +399,8 @@ func (s *Stream) sendWindowUpdateWithHooks(onCancel func()) (bool, error) {
 		s.recvLock.Unlock()
 		return false, nil
 	}
-	if s.recvBuf != nil {
-		bufLen = uint32(s.recvBuf.Len())
-	}
+	max := s.recvWindowTarget
+	bufLen := uint32(s.recvBuf.len())
 	delta := (max - bufLen) - s.recvWindow
 
 	// Check if we can omit the update
@@ -671,7 +668,7 @@ func (s *Stream) resetLocked() {
 	}
 	s.recvLock.Lock()
 	s.recvReset = true
-	s.recvBuf = nil
+	s.recvBuf.discard()
 	s.recvLock.Unlock()
 }
 
@@ -894,31 +891,48 @@ func (s *Stream) readData(hdr header, flags uint16, conn io.Reader) error {
 		return ErrRecvWindowExceeded
 	}
 
-	// Read directly into reusable, unpublished buffer capacity. recvLoop is
-	// the only buffer writer; concurrent Read calls advance only its offset.
-	// Neither Read nor Shrink may reset/reuse this tail while it is reserved.
-	if s.recvBuf == nil {
-		s.recvBuf = new(bytes.Buffer)
-	}
-	buf := s.recvBuf
-	buf.Grow(int(length))
-	data := buf.AvailableBuffer()[:length]
 	s.recvInFlight = true
 	s.recvLock.Unlock()
 	s.stateLock.Unlock()
 
-	// Unlike io.ReadFull, retain a non-EOF error returned with the final bytes.
-	// Each Read is limited to this frame, leaving the next header untouched.
-	var copiedLength int
+	// Stage a whole frame privately. The initial window fits in inline, and
+	// only chunks beyond that window need extra storage for their descriptors.
+	var inline [4]recvChunk
+	var overflow []recvChunk
+	var inlineCount, copiedLength int
 	var err error
-	for copiedLength < len(data) && err == nil {
-		var n int
-		n, err = conn.Read(data[copiedLength:])
-		copiedLength += n
+	remaining := int(length)
+	for remaining > 0 && err == nil {
+		want := minInt(remaining, maxChunkSize)
+		ptr := getChunk(want)
+		buf := (*ptr)[:want]
+		// Unlike io.ReadFull, retain a non-EOF error with the final bytes.
+		chunkRead := 0
+		for chunkRead < len(buf) && err == nil {
+			var n int
+			n, err = conn.Read(buf[chunkRead:])
+			chunkRead += n
+		}
+		if chunkRead == 0 {
+			putChunk(ptr)
+			break
+		}
+		chunk := recvChunk{poolPtr: ptr, data: buf[:chunkRead]}
+		if inlineCount < len(inline) {
+			inline[inlineCount] = chunk
+			inlineCount++
+		} else {
+			if overflow == nil {
+				overflow = make([]recvChunk, 0, 1+(remaining-1)/maxChunkSize)
+			}
+			overflow = append(overflow, chunk)
+		}
+		copiedLength += chunkRead
+		remaining -= chunkRead
 	}
 	if err == io.EOF {
 		err = nil
-		if copiedLength != len(data) {
+		if copiedLength != int(length) {
 			err = io.ErrUnexpectedEOF
 		}
 	}
@@ -927,15 +941,20 @@ func (s *Stream) readData(hdr header, flags uint16, conn io.Reader) error {
 	}
 
 	s.recvLock.Lock()
-	if !s.recvReset {
-		// Extend the buffer over its own reserved tail: source and destination
-		// are identical, so no temporary payload allocation or copy is needed.
-		_, _ = buf.Write(data[:copiedLength])
-		// Retain partial bytes on transport failure as before; only a reset
-		// discards them. Failed frames never consume receive-window credit.
-		if err == nil {
-			s.recvWindow -= uint32(copiedLength)
+	publish := func(chunks []recvChunk) {
+		for _, chunk := range chunks {
+			if s.recvReset {
+				putChunk(chunk.poolPtr)
+			} else {
+				s.recvBuf.push(chunk)
+			}
 		}
+	}
+	publish(inline[:inlineCount])
+	publish(overflow)
+	// Partial bytes survive transport failure without consuming credit.
+	if !s.recvReset && err == nil {
+		s.recvWindow -= uint32(copiedLength)
 	}
 	s.recvInFlight = false
 	s.recvLock.Unlock()
@@ -979,8 +998,8 @@ func (s *Stream) SetWriteDeadline(t time.Time) error {
 // the idle memory utilization.
 func (s *Stream) Shrink() {
 	s.recvLock.Lock()
-	if !s.recvInFlight && s.recvBuf != nil && s.recvBuf.Len() == 0 {
-		s.recvBuf = nil
+	if !s.recvInFlight && s.recvBuf.len() == 0 {
+		s.recvBuf.releaseIfEmpty()
 	}
 	s.recvLock.Unlock()
 }

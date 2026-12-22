@@ -64,11 +64,7 @@ func waitShutdownReceive(t *testing.T, stream *Stream, buffered int, inFlight bo
 	deadline := time.Now().Add(time.Second)
 	for {
 		stream.recvLock.Lock()
-		n := 0
-		if stream.recvBuf != nil {
-			n = stream.recvBuf.Len()
-		}
-		ready := n == buffered && stream.recvInFlight == inFlight
+		ready := stream.recvBuf.len() == buffered && stream.recvInFlight == inFlight
 		stream.recvLock.Unlock()
 		if ready {
 			return
