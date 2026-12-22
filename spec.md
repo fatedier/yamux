@@ -34,8 +34,7 @@ message types are supported:
 * 0x0 Data - Used to transmit data. May transmit zero length payloads
   depending on the flags.
 
-* 0x1 Window Update - Used to updated the senders receive window size.
-  This is used to implement per-session flow control.
+* 0x1 Window Update - Grants the sender additional credit for one stream.
 
 * 0x2 Ping - Used to measure RTT. It can also be used to heart-beat
   and do keep-alives over TCP.
@@ -197,14 +196,25 @@ guarantee delivery when queueing or the underlying connection fails.
 
 ## Flow Control
 
-When Yamux is initially starts each stream with a 256KB window size.
-There is no window size for the session.
+Both peers start each stream with 256 KiB of credit in each direction.
+There is no session window. A receiver can grant additional credit in
+the SYN or ACK and replenish it with Window Updates as data is read.
 
-To prevent the streams from stalling, window update frames should be
-sent regularly. Yamux can be configured to provide a larger limit for
-windows sizes. Both sides assume the initial 256KB window, but can
-immediately send a window update as part of the SYN/ACK indicating a
-larger window.
+The receive window target is fixed at `MaxStreamWindowSize` when
+`InitialStreamWindowSize` is zero (the default) or equal to the maximum.
+An initial size from 256 KiB up to but excluding the maximum enables
+growth. Fast reads relative to the smoothed round-trip time (RTT) can
+double the target up to the maximum.
+
+With growth enabled, the receiver samples RTT with Ping at startup and
+reuses periodic keepalive pings. With keepalive disabled, it probes at
+`KeepAliveInterval` and tolerates missed replies. Ping requests and
+replies take priority between frames without reordering stream traffic.
+Priority bursts are bounded to prevent starvation of stream frames.
+
+The target never shrinks. Growth uses only nonnegative version-0 Window
+Update deltas and standard Ping requests and replies. Each peer can
+enable growth independently without negotiation or changes to older peers.
 
 Both sides should track the number of bytes sent in Data frames
 only, as only they are tracked as part of the window size.

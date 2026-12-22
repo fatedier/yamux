@@ -29,6 +29,11 @@ type Config struct {
 	// an expectation that things will move along quickly.
 	ConnectionWriteTimeout time.Duration
 
+	// InitialStreamWindowSize sets the initial receive window per stream.
+	// Zero uses MaxStreamWindowSize. A nonzero value below the maximum
+	// enables RTT-based growth and periodic probes even without keepalive.
+	InitialStreamWindowSize uint32
+
 	// MaxStreamWindowSize is used to control the maximum
 	// window size that we allow for a stream.
 	MaxStreamWindowSize uint32
@@ -85,6 +90,9 @@ func VerifyConfig(config *Config) error {
 	}
 	if config.MaxStreamWindowSize < initialStreamWindow {
 		return fmt.Errorf("MaxStreamWindowSize must be larger than %d", initialStreamWindow)
+	}
+	if initial := config.InitialStreamWindowSize; initial != 0 && (initial < initialStreamWindow || initial > config.MaxStreamWindowSize) {
+		return fmt.Errorf("InitialStreamWindowSize must be zero or between %d and %d", initialStreamWindow, config.MaxStreamWindowSize)
 	}
 	if config.LogOutput != nil && config.Logger != nil {
 		return fmt.Errorf("both Logger and LogOutput may not be set, select one")

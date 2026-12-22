@@ -1894,7 +1894,9 @@ func newSendTestSession(conn io.ReadWriteCloser, timeout time.Duration) *Session
 		},
 		logger:     log.New(io.Discard, "", 0),
 		conn:       conn,
+		pings:      make(map[uint32]chan struct{}),
 		sendCh:     make(chan *sendReady, 8),
+		pingCh:     make(chan *sendReady, 32),
 		sendDoneCh: make(chan struct{}),
 		shutdownCh: make(chan struct{}),
 	}
@@ -2642,8 +2644,7 @@ func TestStreamCloseTimeoutSendsRSTWhenOwned(t *testing.T) {
 
 func TestSessionPingShutdownReleasesPendingOwnership(t *testing.T) {
 	session := newSendTestSession(nil, time.Second)
-	session.pings = make(map[uint32]chan struct{})
-	session.sendCh = make(chan *sendReady)
+	session.pingCh = make(chan *sendReady)
 	close(session.shutdownCh)
 
 	if _, err := session.Ping(); err != ErrSessionShutdown {
