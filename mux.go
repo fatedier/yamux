@@ -23,6 +23,13 @@ type Config struct {
 	// KeepAliveInterval is how often to perform the keep alive
 	KeepAliveInterval time.Duration
 
+	// KeepAliveTimeout limits only the total time Ping waits to send a
+	// probe and receive its reply, including keepalive and RTT probes.
+	// It does not affect normal data writes or the ConnectionWriteTimeout
+	// safety valve for transport writes. Zero uses ConnectionWriteTimeout
+	// (10s by default), including any value set by the caller.
+	KeepAliveTimeout time.Duration
+
 	// ConnectionWriteTimeout is meant to be a "safety valve" timeout after
 	// we which will suspect a problem with the underlying connection and
 	// close it. This is only applied to writes, where's there's generally
@@ -87,6 +94,9 @@ func VerifyConfig(config *Config) error {
 	}
 	if config.KeepAliveInterval == 0 {
 		return fmt.Errorf("keep-alive interval must be positive")
+	}
+	if config.KeepAliveTimeout < 0 {
+		return fmt.Errorf("keep-alive timeout must be non-negative")
 	}
 	if config.MaxStreamWindowSize < initialStreamWindow {
 		return fmt.Errorf("MaxStreamWindowSize must be larger than %d", initialStreamWindow)

@@ -139,9 +139,8 @@ func newSendReadyWithCommit(hdr header, body []byte, onCancel, onCommit func()) 
 	}
 }
 
-// cancel prevents a queued request from reaching the wire. It returns false
-// once sendLoop has claimed the request, in which case the caller must wait
-// for the request's actual completion.
+// cancel prevents a queued request from reaching the wire. Once sendLoop
+// claims the request, it returns false and sendLoop owns completion.
 func (r *sendReady) cancel() bool {
 	r.mu.Lock()
 	if r.state != sendReadyQueued {
@@ -150,6 +149,7 @@ func (r *sendReady) cancel() bool {
 	}
 	r.state = sendReadyCanceled
 	r.Body = nil
+	r.onCommit = nil
 	onCancel := r.onCancel
 	r.onCancel = nil
 	r.mu.Unlock()
@@ -520,8 +520,21 @@ func (s *Session) goAway(reason uint32) header {
 	return hdr
 }
 
-// Ping is used to measure the RTT response time
+func (s *Session) keepAliveTimeout() time.Duration {
+	if s.config.KeepAliveTimeout > 0 {
+		return s.config.KeepAliveTimeout
+	}
+	return s.config.ConnectionWriteTimeout
+}
+
+// Ping measures the round-trip time from write commitment to reply.
+// KeepAliveTimeout covers both sending the probe and waiting for its reply.
+// Expiration returns ErrTimeout, except that a zero KeepAliveTimeout
+// preserves ErrConnectionWriteTimeout while waiting to send.
 func (s *Session) Ping() (time.Duration, error) {
+	timer := time.NewTimer(s.keepAliveTimeout())
+	defer timer.Stop()
+
 	// Get a channel for the ping
 	ch := make(chan struct{})
 
@@ -541,29 +554,26 @@ func (s *Session) Ping() (time.Duration, error) {
 	// Send the ping request
 	hdr := header(make([]byte, headerSize))
 	hdr.encode(typePing, flagSYN, 0, id)
-	// Start at commitment to exclude queue time. A successful send wait
-	// receives ready.done after this callback, even if the pong arrived first.
+	// Only read sentAt after receiving a successful ready.done, which
+	// synchronizes with onCommit even if the pong arrived first.
 	var sentAt time.Time
 	onCommit := func() { sentAt = time.Now() }
-	// Ping owns its copied header and has no caller-owned body. Its caller may
-	// stop waiting after commitment so keepalive can still terminate a session
-	// whose transport cannot enforce write deadlines.
-	if err := s.waitForSendErrWithAbortBounded(hdr, nil, nil, onCommit, nil, true); err != nil {
+	ready := newSendReadyWithCommit(hdr, nil, nil, onCommit)
+	if err := s.waitForSendReady(ready, timer.C, true); err != nil {
 		return 0, err
 	}
 
-	// Wait for a response
+	// Wait for a response with the remaining probe budget.
 	select {
 	case <-ch:
-	case <-time.After(s.config.ConnectionWriteTimeout):
-		return 0, ErrTimeout
+	case <-timer.C:
+		return 0, s.sendCancellationError(ErrTimeout)
 	case <-s.shutdownCh:
 		return 0, ErrSessionShutdown
 	}
 
 	s.pingLock.Lock()
 	recvAt := s.pingAckTimes[id]
-	delete(s.pingAckTimes, id)
 	s.pingLock.Unlock()
 	if sentAt.IsZero() || recvAt.IsZero() {
 		return 0, nil
@@ -654,12 +664,6 @@ func (s *Session) waitForSendErrWithCommit(hdr header, body []byte, onCancel, on
 }
 
 func (s *Session) waitForSendErrWithAbort(hdr header, body []byte, onCancel, onCommit func(), abortCh <-chan struct{}) error {
-	return s.waitForSendErrWithAbortBounded(hdr, body, onCancel, onCommit, abortCh, false)
-}
-
-// boundedPing only bounds the Ping caller's wait; it does not cancel a
-// committed request. All stream sends still wait for transport completion.
-func (s *Session) waitForSendErrWithAbortBounded(hdr header, body []byte, onCancel, onCommit func(), abortCh <-chan struct{}, boundedPing bool) error {
 	t := timerPool.Get()
 	timer := t.(*time.Timer)
 	timer.Reset(s.config.ConnectionWriteTimeout)
@@ -674,6 +678,13 @@ func (s *Session) waitForSendErrWithAbortBounded(hdr header, body []byte, onCanc
 
 	ready := newSendReadyWithCommit(hdr, body, onCancel, onCommit)
 	ready.abortCh = abortCh
+	return s.waitForSendReady(ready, timer.C, false)
+}
+
+// Only Ping can stop waiting after commitment. It owns its copied header
+// and has no caller-owned body. Stream sends wait for transport completion.
+func (s *Session) waitForSendReady(ready *sendReady, timeout <-chan time.Time, boundedPing bool) error {
+	abortCh := ready.abortCh
 	// Prefer an already published terminal state over an available queue slot.
 	select {
 	case <-abortCh:
@@ -686,26 +697,24 @@ func (s *Session) waitForSendErrWithAbortBounded(hdr header, body []byte, onCanc
 		return ErrSessionShutdown
 	}
 	queue := s.sendCh
+	timeoutErr := ErrConnectionWriteTimeout
 	if boundedPing {
 		queue = s.pingCh
+		if s.config.KeepAliveTimeout > 0 {
+			timeoutErr = ErrTimeout
+		}
 	}
 	select {
 	case queue <- ready:
 	case <-abortCh:
-		if ready.cancel() {
-			return ErrConnectionReset
-		}
-		return <-ready.done
+		ready.cancel()
+		return ErrConnectionReset
 	case <-s.shutdownCh:
-		if ready.cancel() || boundedPing {
-			return ErrSessionShutdown
-		}
-		return <-ready.done
-	case <-timer.C:
-		if ready.cancel() || boundedPing {
-			return s.sendCancellationError(ErrConnectionWriteTimeout)
-		}
-		return <-ready.done
+		ready.cancel()
+		return ErrSessionShutdown
+	case <-timeout:
+		ready.cancel()
+		return s.sendCancellationError(timeoutErr)
 	}
 
 	select {
@@ -717,16 +726,25 @@ func (s *Session) waitForSendErrWithAbortBounded(hdr header, body []byte, onCanc
 		}
 		return <-ready.done
 	case <-s.shutdownCh:
-		if ready.cancel() || boundedPing {
-			return ErrSessionShutdown
-		}
-		return <-ready.done
-	case <-timer.C:
-		if ready.cancel() || boundedPing {
-			return s.sendCancellationError(ErrConnectionWriteTimeout)
-		}
+	case <-timeout:
+	}
+	if ready.cancel() {
+		return s.sendCancellationError(timeoutErr)
+	}
+	if !boundedPing {
 		return <-ready.done
 	}
+	// sendLoop publishes a write failure before initiating shutdown.
+	// Prefer that error if both signals are ready. A successful write
+	// cannot restart the wait once the probe timer has fired.
+	select {
+	case err := <-ready.done:
+		if err != nil {
+			return err
+		}
+	default:
+	}
+	return s.sendCancellationError(timeoutErr)
 }
 
 // sendNoWait does a send without waiting. Since there's the expectation that
@@ -831,7 +849,7 @@ func (s *Session) sendLoop() error {
 		}
 		return nil
 	}
-	sendOne := func(ready *sendReady) error {
+	sendOne := func(ready *sendReady, fromPing bool) error {
 		body, ok := ready.claim()
 		if !ok {
 			return nil
@@ -843,7 +861,13 @@ func (s *Session) sendLoop() error {
 			}
 			s.recordShutdownErr(err)
 		}
-		ready.complete(err)
+		// Shutdown can interrupt an in-flight Ping. If the write itself
+		// failed first, publish its error before send initiates shutdown.
+		if fromPing && s.IsClosed() {
+			ready.complete(ErrSessionShutdown)
+		} else {
+			ready.complete(err)
+		}
 		return err
 	}
 	pingStreak := 0
@@ -877,7 +901,7 @@ func (s *Session) sendLoop() error {
 		} else if pingStreak < maxConsecutivePingSends {
 			pingStreak++
 		}
-		if err := sendOne(ready); err != nil {
+		if err := sendOne(ready, fromPing); err != nil {
 			return err
 		}
 	}

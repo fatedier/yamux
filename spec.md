@@ -212,6 +212,11 @@ reuses periodic keepalive pings. With keepalive disabled, it probes at
 replies take priority between frames without reordering stream traffic.
 Priority bursts are bounded to prevent starvation of stream frames.
 
+Each Ping, including a keepalive or RTT probe, has one `KeepAliveTimeout`
+budget for queueing, sending, and waiting for the ACK. Zero uses
+`ConnectionWriteTimeout`, which independently governs transport writes
+for all frames, including Ping requests and replies.
+
 The target never shrinks. Growth uses only nonnegative version-0 Window
 Update deltas and standard Ping requests and replies. Each peer can
 enable growth independently without negotiation or changes to older peers.
