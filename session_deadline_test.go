@@ -221,17 +221,23 @@ func (c *scriptedDeadlineConn) SetWriteDeadline(d time.Time) error {
 
 func TestSessionFrameDeadlineAndErrors(t *testing.T) {
 	transportErr := errors.New("transport failure")
+	small := []byte("payload")
+	split := make([]byte, maxCoalesceWriteSize-headerSize+2) // Allow a partial tail write.
 	for _, tc := range []struct {
 		name      string
+		body      []byte
 		failWrite int
 		err       error
 		want      error
 	}{
-		{"success", 0, nil, nil},
-		{"partial-header-timeout", 1, os.ErrDeadlineExceeded, ErrConnectionWriteTimeout},
-		{"partial-body-timeout", 2, os.ErrDeadlineExceeded, ErrConnectionWriteTimeout},
-		{"short-header", 1, nil, io.ErrShortWrite},
-		{"body-transport-error", 2, transportErr, transportErr},
+		{"success", small, 0, nil, nil},
+		{"partial-frame-timeout", small, 1, os.ErrDeadlineExceeded, ErrConnectionWriteTimeout},
+		{"short-frame", small, 1, nil, io.ErrShortWrite},
+		{"frame-transport-error", small, 1, transportErr, transportErr},
+		{"split-success", split, 0, nil, nil},
+		{"partial-tail-timeout", split, 2, os.ErrDeadlineExceeded, ErrConnectionWriteTimeout},
+		{"short-tail", split, 2, nil, io.ErrShortWrite},
+		{"tail-transport-error", split, 2, transportErr, transportErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writes := 0
@@ -248,7 +254,7 @@ func TestSessionFrameDeadlineAndErrors(t *testing.T) {
 			}
 			session := newSendTestSession(conn, 200*time.Millisecond)
 			var canceled atomic.Bool
-			request := newSendReadyWithHooks(make(header, headerSize), []byte("payload"), func() { canceled.Store(true) })
+			request := newSendReadyWithHooks(make(header, headerSize), tc.body, func() { canceled.Store(true) })
 			session.sendCh <- request
 			loop := startSendLoop(session)
 			if err := awaitSendResult(t, request.done); err != tc.want {

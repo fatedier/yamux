@@ -2031,16 +2031,14 @@ func TestSession_QueuedStreamWriteTimeoutCancellation(t *testing.T) {
 		nextResultCh <- writeResult{n: n, err: err}
 	}()
 
-	writtenHeader := awaitControlledWrite(t, conn)
-	if header(writtenHeader).MsgType() != typeData || header(writtenHeader).Length() != 4 {
-		t.Fatalf("unexpected next stream header: %v", header(writtenHeader))
+	frame := awaitControlledWrite(t, conn)
+	if hdr := header(frame); hdr.MsgType() != typeData || hdr.Length() != 4 {
+		t.Fatalf("unexpected next stream header: %v", hdr)
 	}
-	releaseControlledWrite(t, conn, controlledWriteResult{n: len(writtenHeader)})
-	writtenBody := awaitControlledWrite(t, conn)
-	if !bytes.Equal(writtenBody, []byte("next")) {
-		t.Fatalf("unexpected next stream body: %q", writtenBody)
+	if body := frame[headerSize:]; string(body) != "next" {
+		t.Fatalf("unexpected next stream body: %q", body)
 	}
-	releaseControlledWrite(t, conn, controlledWriteResult{n: len(writtenBody)})
+	releaseControlledWrite(t, conn, controlledWriteResult{n: len(frame)})
 	select {
 	case result := <-nextResultCh:
 		if result.n != 4 || result.err != nil {
@@ -2070,9 +2068,12 @@ func TestSession_CommittedWriteWaitsForCompletion(t *testing.T) {
 		resultCh <- writeResult{n: n, err: err}
 	}()
 
-	writtenHeader := awaitControlledWrite(t, conn)
-	if header(writtenHeader).MsgType() != typeData || header(writtenHeader).Length() != uint32(len(payload)) {
-		t.Fatalf("unexpected data header: %v", header(writtenHeader))
+	frame := awaitControlledWrite(t, conn)
+	if hdr := header(frame); hdr.MsgType() != typeData || hdr.Length() != uint32(len(payload)) {
+		t.Fatalf("unexpected data header: %v", hdr)
+	}
+	if body := frame[headerSize:]; !bytes.Equal(body, payload) {
+		t.Fatalf("unexpected data body: got %q, want %q", body, payload)
 	}
 
 	// Reaching the transport Write means sendLoop has committed the request.
@@ -2083,12 +2084,7 @@ func TestSession_CommittedWriteWaitsForCompletion(t *testing.T) {
 	case <-time.After(3 * session.config.ConnectionWriteTimeout):
 	}
 
-	releaseControlledWrite(t, conn, controlledWriteResult{n: len(writtenHeader)})
-	writtenBody := awaitControlledWrite(t, conn)
-	if !bytes.Equal(writtenBody, payload) {
-		t.Fatalf("unexpected data body: got %q, want %q", writtenBody, payload)
-	}
-	releaseControlledWrite(t, conn, controlledWriteResult{n: len(writtenBody)})
+	releaseControlledWrite(t, conn, controlledWriteResult{n: len(frame)})
 
 	select {
 	case result := <-resultCh:
@@ -2294,34 +2290,36 @@ func TestSession_QueuedHeadersHaveRequestOwnership(t *testing.T) {
 }
 
 func TestSession_TransportWriteFailures(t *testing.T) {
+	const tailSize = 7
+	const payloadSize = maxCoalesceWriteSize - headerSize + tailSize
 	transportErr := errors.New("transport write failed")
 	tests := []struct {
-		name        string
-		releaseBody bool
-		result      controlledWriteResult
-		wantErr     error
+		name       string
+		failOnTail bool
+		result     controlledWriteResult
+		wantErr    error
 	}{
 		{
-			name:    "header error",
+			name:    "first write error",
 			result:  controlledWriteResult{err: transportErr},
 			wantErr: transportErr,
 		},
 		{
-			name:    "header short write",
+			name:    "first short write",
 			result:  controlledWriteResult{n: headerSize - 1},
 			wantErr: io.ErrShortWrite,
 		},
 		{
-			name:        "body error",
-			releaseBody: true,
-			result:      controlledWriteResult{err: transportErr},
-			wantErr:     transportErr,
+			name:       "tail error",
+			failOnTail: true,
+			result:     controlledWriteResult{err: transportErr},
+			wantErr:    transportErr,
 		},
 		{
-			name:        "body short write",
-			releaseBody: true,
-			result:      controlledWriteResult{n: len("payload") - 1},
-			wantErr:     io.ErrShortWrite,
+			name:       "tail short write",
+			failOnTail: true,
+			result:     controlledWriteResult{n: tailSize - 1},
+			wantErr:    io.ErrShortWrite,
 		},
 	}
 
@@ -2338,18 +2336,21 @@ func TestSession_TransportWriteFailures(t *testing.T) {
 			}
 			resultCh := make(chan writeResult, 1)
 			go func() {
-				n, err := stream.Write([]byte("payload"))
+				n, err := stream.Write(make([]byte, payloadSize))
 				resultCh <- writeResult{n: n, err: err}
 			}()
 
-			headerWrite := awaitControlledWrite(t, conn)
-			if tc.releaseBody {
-				releaseControlledWrite(t, conn, controlledWriteResult{n: len(headerWrite)})
-				_ = awaitControlledWrite(t, conn)
-				releaseControlledWrite(t, conn, controlledWriteResult{n: tc.result.n, err: tc.result.err})
-			} else {
-				releaseControlledWrite(t, conn, tc.result)
+			first := awaitControlledWrite(t, conn)
+			if tc.failOnTail {
+				releaseControlledWrite(t, conn, controlledWriteResult{n: len(first)})
+				if tail := awaitControlledWrite(t, conn); len(tail) != tailSize {
+					t.Fatalf("tail length: got %d, want %d", len(tail), tailSize)
+				}
 			}
+			if window := atomic.LoadUint32(&stream.sendWindow); window != initialStreamWindow-payloadSize {
+				t.Fatalf("send window before failure: got %d, want %d", window, initialStreamWindow-payloadSize)
+			}
+			releaseControlledWrite(t, conn, tc.result)
 
 			select {
 			case result := <-resultCh:

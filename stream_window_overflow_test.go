@@ -117,34 +117,21 @@ func TestStreamIncrSendWindowAllowsInFlightReplenishment(t *testing.T) {
 		writeErrCh <- err
 	}()
 
-	// Wait until the DATA header is committed but its body is still blocked.
-	var frame []byte
-	select {
-	case frame = <-conn.writes:
-	case <-time.After(time.Second):
-		t.Fatal("DATA header was not committed")
+	// The committed DATA frame has already consumed credit while Write is blocked.
+	frame := awaitControlledWrite(t, conn)
+	if len(frame) != headerSize+1 || header(frame).MsgType() != typeData || frame[headerSize] != 1 {
+		t.Fatalf("unexpected DATA frame: %v", frame)
 	}
-	if len(frame) != headerSize {
-		t.Fatalf("first write length: got %d, want header %d", len(frame), headerSize)
+	if got := atomic.LoadUint32(&stream.sendWindow); got != math.MaxUint32-1 {
+		t.Fatalf("pre-deducted window: got %d, want %d", got, uint32(math.MaxUint32-1))
 	}
 
-	// The peer has received the byte represented by the committed header, so a
-	// one-byte replenishment is valid even though the writer has not debited it.
+	// The peer can replenish that byte before the transport Write returns.
 	if err := stream.incrSendWindow(windowUpdateHeader(stream.id, 1, 0), 0); err != nil {
 		t.Fatalf("in-flight replenishment: %v", err)
 	}
 
-	conn.results <- controlledWriteResult{n: len(frame)}
-	var body []byte
-	select {
-	case body = <-conn.writes:
-	case <-time.After(time.Second):
-		t.Fatal("DATA body was not written")
-	}
-	if len(body) != 1 {
-		t.Fatalf("body length: got %d, want 1", len(body))
-	}
-	conn.results <- controlledWriteResult{n: len(body)}
+	releaseControlledWrite(t, conn, controlledWriteResult{n: len(frame)})
 
 	select {
 	case err := <-writeErrCh:
