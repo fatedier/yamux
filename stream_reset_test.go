@@ -280,11 +280,10 @@ func TestStreamResetCommittedWrite(t *testing.T) {
 					t.Fatalf("committed Write returned early: %v", err)
 				default:
 				}
-				releaseControlledWrite(t, conn, controlledWriteResult{n: headerSize})
-				if body := awaitControlledWrite(t, conn); string(body) != "abc" {
+				if body := frame[headerSize:]; string(body) != "abc" {
 					t.Fatalf("body: %q", body)
 				}
-				releaseControlledWrite(t, conn, controlledWriteResult{n: 3})
+				releaseControlledWrite(t, conn, controlledWriteResult{n: len(frame)})
 				want := error(nil)
 				if partial {
 					want = ErrConnectionReset

@@ -18,7 +18,10 @@ import (
 	"time"
 )
 
-const maxConsecutivePingSends = 8
+const (
+	maxConsecutivePingSends = 8
+	maxCoalesceWriteSize    = 16 * 1024 // Maximum plaintext size of a TLS record.
+)
 
 // Session is used to wrap a reliable ordered connection and to
 // multiplex it into multiple streams.
@@ -800,6 +803,7 @@ func (s *Session) sendLoop() error {
 	defer close(s.sendDoneCh)
 	deadlineConn, _ := s.conn.(interface{ SetWriteDeadline(time.Time) error })
 	deadlineArmed := false
+	var frameBuf []byte
 	write := func(hdr, body []byte) error {
 		if deadlineConn != nil {
 			s.writeDeadlineLock.Lock()
@@ -837,12 +841,30 @@ func (s *Session) sendLoop() error {
 			}
 		}
 		// A single deadline covers the whole frame, including its body.
-		if err := writeFrame(s.conn, hdr); err != nil {
-			s.logger.Printf("[ERR] yamux: Failed to write header: %v", err)
+		if len(body) == 0 {
+			err := writeFrame(s.conn, hdr)
+			if err != nil {
+				s.logger.Printf("[ERR] yamux: Failed to write header: %v", err)
+			}
 			return err
 		}
-		if len(body) > 0 {
-			if err := writeFrame(s.conn, body); err != nil {
+
+		// Coalesce the header with a bounded prefix and write any tail directly.
+		headLen := minInt(len(body), maxCoalesceWriteSize-len(hdr))
+		frameLen := len(hdr) + headLen
+		if cap(frameBuf) < frameLen {
+			frameBuf = make([]byte, frameLen)
+		} else {
+			frameBuf = frameBuf[:frameLen]
+		}
+		copy(frameBuf, hdr)
+		copy(frameBuf[len(hdr):], body[:headLen])
+		if err := writeFrame(s.conn, frameBuf); err != nil {
+			s.logger.Printf("[ERR] yamux: Failed to write data frame: %v", err)
+			return err
+		}
+		if headLen < len(body) {
+			if err := writeFrame(s.conn, body[headLen:]); err != nil {
 				s.logger.Printf("[ERR] yamux: Failed to write body: %v", err)
 				return err
 			}
